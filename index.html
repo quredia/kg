@@ -577,8 +577,10 @@ function buildCar(){
  // 小物
  box(g,M.blk,.20,.022,1.50,1.93,.185,0);                                    // チンスポイラー
  for(const s of[1,-1]){
-  const mx=.60,mz=gz(mx,.86);
-  box(g,M.blk,.05,.012,.13,mx,.862,s*(mz+.03),0);
+  const mx=.47,mz=.835;
+  {const a=new T.Vector3(mx+.035,topY(mx,.835)-.012,s*.835),b=new T.Vector3(mx+.008,.862,s*.925),d=b.clone().sub(a),k=new T.Mesh(new T.CylinderGeometry(.009,.013,d.length(),20),M.blk);
+   k.position.copy(a).addScaledVector(d,.5);k.quaternion.setFromUnitVectors(new T.Vector3(0,1,0),d.clone().normalize());k.scale.set(2,1,.8);g.add(k);
+   const f=new T.Mesh(new T.SphereGeometry(1,20,10),M.blk);f.scale.set(.036,.009,.018);f.position.set(a.x,topY(mx,.835)+.001,a.z);g.add(f)}
   const mr=new T.Mesh(new T.SphereGeometry(1,28,18),paint);const n=mr.geometry.attributes.position.count,I=new Float32Array(n*4);for(let i=0;i<n;i++){I[i*4+1]=.9;I[i*4+3]=20}
   mr.geometry.setAttribute('aI',new T.BufferAttribute(I,4));mr.geometry.setAttribute('aR',new T.BufferAttribute(new Float32Array(n*2),2));
   {const p=mr.geometry.attributes.position;for(let i=0;i<p.count;i++)if(p.getX(i)<-.66)p.setX(i,-.66);mr.geometry.computeVertexNormals()}mr.scale.set(.075,.042,.085);mr.position.set(mx+.005,.888,s*(mz+.125));g.add(mr);
