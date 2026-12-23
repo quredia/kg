@@ -989,11 +989,11 @@ const buildWorld = (gl, scene, BG, opt) => {
     sunPanel.position.copy(dir(az, Math.max(e, 12) * .7 + 8)).multiplyScalar(5.6); sunPanel.lookAt(0, 0, 0);
     const sk = day ? key.color.clone().multiplyScalar(Math.min(1, key.intensity / 2.6)) : new T.Color(.02, .03, .06);
     for (const [m, q, role] of parts) m.color.copy(q).multiply(role === 'amb' ? amb : role === 'sun' ? sk : amb.clone().setScalar(night));
-    const old = env; { const x = gl.xr.enabled; gl.xr.enabled = false; env = pm.fromScene(room, .03); gl.xr.enabled = x; } scene.environment = env.texture; old?.dispose();
+    const old = env; probe ??= makeProbe(scene, room); probe.update(); { const x = gl.xr.enabled; gl.xr.enabled = false; env = pm.fromScene(room, .03); gl.xr.enabled = x; } scene.environment = env.texture; old?.dispose();
     gl.shadowMap.needsUpdate = true; dirty = true;
     const hh = String(Math.floor(min / 60)).padStart(2, '0') + ':' + String(Math.floor(min % 60)).padStart(2, '0'); label = hh;
   };
-  let label = '', darkness = 0, pending = null, dirty = true;
+  let label = '', probe = null, darkness = 0, pending = null, dirty = true;
 
   // Herringbone floor, drawn once: the pattern repeats every 12 by 12 plank widths
   const N = 6, C = 1536, px = C / 24, cv = document.createElement('canvas'); cv.width = cv.height = C;
@@ -1032,7 +1032,41 @@ const buildWorld = (gl, scene, BG, opt) => {
 
   return {key, rim, beams, pool, drive, car, st, setTime, get darkness() { return darkness; }, get clock() { return clock; }, get label() { return label; }};
 };
+// ---- 描画の軽量化: three.js の光の計算を、見た目がほぼ同じで軽い式に差し替える ----
+const fastShaders = () => {
+  const C = T.ShaderChunk, off = self.__off || {}, sub = (k, a, b) => { if (C[k].split(a).length !== 2) throw new Error('差し替え位置が見つかりません: ' + k); C[k] = C[k].replace(a, () => b); };
+  // 影: 16回読んでいたのを4回にする（隣り合う4点をなめらかに混ぜる）。光に背を向けた面では読まない
+  if (!off.shadow) {
+    const s = C.shadowmap_pars_fragment, a = s.indexOf('shadow = (', s.indexOf('defined( SHADOWMAP_TYPE_PCF_SOFT )')), e = s.indexOf('#elif defined( SHADOWMAP_TYPE_VSM )', a); if (a < 0 || e < a) throw new Error('影の式が見つかりません');
+    C.shadowmap_pars_fragment = s.slice(0, a) + `f = smoothstep( 0.0, 1.0, f );
+      shadow = mix( mix( texture2DCompare( shadowMap, uv, shadowCoord.z ), texture2DCompare( shadowMap, uv + vec2( dx, 0.0 ), shadowCoord.z ), f.x ), mix( texture2DCompare( shadowMap, uv + vec2( 0.0, dy ), shadowCoord.z ), texture2DCompare( shadowMap, uv + texelSize, shadowCoord.z ), f.x ), f.y );
+    ` + s.slice(e);
+    sub('lights_fragment_begin', '( directLight.visible && receiveShadow ) ? getShadow( directionalShadowMap', '( directLight.visible && receiveShadow && dot( geometryNormal, directLight.direction ) > 0.0 ) ? getShadow( directionalShadowMap');
+  }
+  // 直接の光: 光が届かない所、影の中、裏を向いた面では計算しない。つやのない面では、太陽以外の光の照り返し（ほぼ見えない）を省く
+  if (!off.skip) {
+    const RE = 'RE_Direct( directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );', p = C.lights_fragment_begin.split(RE); if (p.length !== 4) throw new Error('光の式の数が違います');
+    const on = 'dot( geometryNormal, directLight.direction ) > 0.0 && directLight.color.r + directLight.color.g + directLight.color.b > 0.0005', soft = `if ( ${on} ) { if ( material.roughness > 0.7 ) reflectedLight.directDiffuse += dot( geometryNormal, directLight.direction ) * directLight.color * BRDF_Lambert( material.diffuseColor ); else ${RE} }`;
+    C.lights_fragment_begin = p[0] + soft + p[1] + soft + p[2] + `if ( ${on} ) { ${RE} }` + p[3];
+  }
+  // まわりからの光: 向きだけで決まる明るさは、9個の係数から計算する
+  if (!off.sh) {
+    C.envmap_physical_pars_fragment = '#ifdef USE_UBER\n#define ENVI vM.z\n#else\n#define ENVI envMapIntensity\n#endif\n' + C.envmap_physical_pars_fragment.replaceAll('* envMapIntensity', '* ENVI');
+    sub('lights_fragment_begin', 'irradiance += getLightProbeIrradiance( lightProbe, geometryNormal );', '');
+    sub('lights_fragment_maps', 'iblIrradiance += getIBLIrradiance( geometryNormal );', 'iblIrradiance += max( vec3( 0.0 ), getLightProbeIrradiance( lightProbe, geometryNormal ) ) * ENVI;');
+    // つやのない面の映り込みは、上の明るさとほぼ同じなので使い回す
+    if (!off.matte) sub('lights_fragment_maps', 'radiance += getIBLRadiance( geometryViewDir, geometryNormal, material.roughness );', '#ifdef USE_CLEARCOAT\n#define SOFTR 0.4\n#else\n#define SOFTR 0.7\n#endif\nif ( material.roughness > SOFTR ) radiance += iblIrradiance * RECIPROCAL_PI; else radiance += getIBLRadiance( geometryViewDir, geometryNormal, material.roughness );');
+  }
+};
+// 映り込み用の部屋から、向きごとの明るさの係数を作る。部屋の色が変わったら update を呼ぶ
+const makeProbe = (scene, room) => {
+  const ms = room.children.filter(o => o.isMesh), W = ms.map(() => Array(9).fill(0)), N = 6000, ray = new T.Raycaster(), d = new T.Vector3(), b = Array(9), P = new T.LightProbe(); room.updateMatrixWorld(true);
+  for (let i = 0; i < N; i++) { const y = 1 - (i + .5) * 2 / N, r = Math.sqrt(1 - y * y), a = i * 2.399963; d.set(r * Math.cos(a), y, r * Math.sin(a)); ray.set(room.position, d); const h = ray.intersectObjects(ms, false)[0]; if (!h) continue; T.SphericalHarmonics3.getBasisAt(d, b); const w = W[ms.indexOf(h.object)]; for (let k = 0; k < 9; k++) w[k] += b[k] * 4 * Math.PI / N; }
+  scene.add(P); const update = () => { for (let k = 0; k < 9; k++) { const c = P.sh.coefficients[k].set(0, 0, 0); ms.forEach((m, i) => { const q = m.material.color; c.x += q.r * W[i][k]; c.y += q.g * W[i][k]; c.z += q.b * W[i][k]; }); } }; update(); return {update};
+};
 // ---- 車の軽量化: 動かない部品を材質ごとに1つへまとめ、距離に応じて細かさを替える ----
+// まとめる間隔（m）: 近く・中くらい・遠く。なめらかな塗装面は粗くても形が変わらない
+const CELLS = {paint: [.006, .014, .028], rubber: [.010, .020, .035], other: [.004, .012, .026]};
 const optimizeCar = car => {
   const g = car.group; g.updateMatrixWorld(true);
   const all = []; g.traverse(o => { if (o !== g) all.push(o); });
@@ -1044,22 +1078,54 @@ const optimizeCar = car => {
   const moved = i => c[i].some((v, k) => Math.abs(v - a[i][k]) > 1e-6 || Math.abs(v - b[i][k]) > 1e-6);
   // 窓を抜いてある屋根まわり（塗装・ガラス・内張りで同じ形を使う部品）は、粗くすると窓の縁が乱れるので細かく保つ
   const uses = new Map(); for (const o of list) uses.set(o.geometry, (uses.get(o.geometry) || 0) + 1); const fine = o => !!o.geometry.attributes.aI && uses.get(o.geometry) > 1;
-  const inv = g.matrixWorld.clone().invert(), bins = new Map(), mm = new T.Matrix4(), im = new T.Matrix4();
+  // 色・つや・金属感だけが違う無地の材質は、その値を頂点に持たせて1つの材質にまとめる。夜やライトで値が変わる物は除く
+  const val = m => [m.color?.getHex(), m.emissive?.getHex(), m.emissiveIntensity, m.roughness, m.metalness, m.envMapIntensity, m.opacity].join(), mats = [...new Set(list.map(o => o.material).filter(m => !Array.isArray(m)))];
+  const v0 = mats.map(val), moves = new Set(), look = () => mats.forEach((m, i) => { if (val(m) !== v0[i]) moves.add(m); }); car.night(1); look(); car.turn(1, 1); look(); car.lamp(1); look(); car.lamp(0); car.turn(0, 0); car.night(0); look();
+  const plain = m => m.type === 'MeshStandardMaterial' && !Object.hasOwn(m, 'onBeforeCompile') && !moves.has(m) && !m.transparent && !m.vertexColors && !m.polygonOffset && !m.alphaTest && !m.envMap && !m.map && !m.bumpMap && !m.normalMap && !m.roughnessMap && !m.metalnessMap && !m.emissiveMap && !m.aoMap && m.emissive.getHex() === 0;
+  const ubers = {}, uber = m => ubers[m.side] ??= (() => { const u = new T.MeshStandardMaterial({vertexColors: true, side: m.side}); u.defines.USE_UBER = ''; u.onBeforeCompile = s => {
+    s.vertexShader = s.vertexShader.replace('#include <common>', '#include <common>\nattribute vec3 aM;varying vec3 vM;').replace('#include <begin_vertex>', '#include <begin_vertex>\nvM=aM;');
+    s.fragmentShader = s.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec3 vM;').replace('#include <roughnessmap_fragment>', 'float roughnessFactor=vM.x;').replace('#include <metalnessmap_fragment>', 'float metalnessFactor=vM.y;'); }; return u; })();
+  // 動く部品は、いつも同じ動きをする物どうし（同じ金具に付いている物）だけをまとめる。基準の部品 rep の座標で持つ
+  const mA = new T.Matrix4(), mB = new T.Matrix4(), rigid = i => [a, b].map(q => mA.fromArray(q[i]).multiply(mB.fromArray(c[i]).invert()).elements.map(v => (Math.round(v * 2e4) / 2e4 + 0).toFixed(4)).join()).join('/'), reps = new Map();
+  const inv0 = g.matrixWorld.clone().invert(), bins = new Map(), mm = new T.Matrix4(), im = new T.Matrix4();
   list.forEach((o, i) => {
-    if (moved(i) || Array.isArray(o.material)) return;
-    const base = o.geometry, names = Object.keys(base.attributes).filter(n => n !== 'uv1' && n !== 'uv2').sort();
-    const key = [o.material.uuid, names, o.castShadow, o.receiveShadow, o.renderOrder, o.customDepthMaterial?.uuid].join('|');
-    if (!bins.has(key)) bins.set(key, {o, geos: []});
+    if (Array.isArray(o.material)) return; const mv = moved(i); let rep = null, inv = inv0; if (mv) { const k = rigid(i); if (!reps.has(k)) reps.set(k, {o, id: reps.size, inv: o.matrixWorld.clone().invert(), parent: o.parent, local: o.matrix.clone()}); rep = reps.get(k); inv = rep.inv; }
+    const base = o.geometry, pl = !self.__off?.uber && plain(o.material), names = pl ? ['normal', 'position'] : Object.keys(base.attributes).filter(n => n !== 'uv1' && n !== 'uv2').sort();
+    const key = [rep ? rep.id : '', pl ? 'uber' + o.material.side : o.material.uuid, names, o.castShadow, o.receiveShadow, o.renderOrder, o.customDepthMaterial?.uuid].join('|');
+    if (!bins.has(key)) bins.set(key, {o, rep, geos: [], mat: pl ? uber(o.material) : o.material});
     const n = o.isInstancedMesh ? o.count : 1;
     for (let k = 0; k < n; k++) {
       const q = new T.BufferGeometry(); for (const nm of names) q.setAttribute(nm, base.attributes[nm].clone());
       const cnt = base.attributes.position.count; q.setIndex(base.index ? Array.from(base.index.array) : Array.from({length: cnt}, (_, j) => j));
       mm.multiplyMatrices(inv, o.matrixWorld); if (o.isInstancedMesh) { o.getMatrixAt(k, im); mm.multiply(im); }
       q.applyMatrix4(mm); if (mm.determinant() < 0) { const x = q.index.array; for (let j = 0; j < x.length; j += 3) { const t = x[j]; x[j] = x[j + 1]; x[j + 1] = t; } }
-      q.userData.fine = fine(o); bins.get(key).geos.push(q);
+      if (pl) { const n = base.attributes.position.count, m = o.material, c = new Float32Array(n * 3), k = new Float32Array(n * 3); for (let j = 0; j < n; j++) { c[j * 3] = m.color.r; c[j * 3 + 1] = m.color.g; c[j * 3 + 2] = m.color.b; k[j * 3] = m.roughness; k[j * 3 + 1] = m.metalness; k[j * 3 + 2] = m.envMapIntensity; } q.setAttribute('color', new T.BufferAttribute(c, 3)); q.setAttribute('aM', new T.BufferAttribute(k, 3)); }
+      q.userData.fine = fine(o); q.userData.cells = CELLS[o.material.type === 'MeshPhysicalMaterial' && base.attributes.aI ? 'paint' : o.material.color.getHexString() === '15130f' ? 'rubber' : 'other']; bins.get(key).geos.push(q);
     }
     o.removeFromParent();
   });
+  // 縦横の網目でできた面（車体、タイヤ、輪など）は、形・向き・塗り分けのずれが許す範囲で、行と列を間引く
+  const grid = (G, [tol, deg]) => {
+    const ix = G.index?.array, N = G.attributes.position.count; if (!ix || ix.length < 600) return null;
+    const cnt = new Map(); for (let i = 0; i < Math.min(ix.length, 3000); i += 3) for (const [a, b] of [[0, 1], [1, 2], [2, 0]]) { const d = Math.abs(ix[i + a] - ix[i + b]); if (d > 1) cnt.set(d, (cnt.get(d) || 0) + 1); }
+    for (const m of [...cnt].sort((a, b) => b[1] - a[1]).slice(0, 3).flatMap(([d]) => [d, d - 1, d + 1])) {
+      if (m < 2 || N % m) continue; const n = N / m, cell = new Uint8Array((n - 1) * (m - 1)); let good = true, pat = null; const first = new Int32Array(cell.length).fill(-1);
+      for (let i = 0; i < ix.length && good; i += 3) { const r = [0, 1, 2].map(k => ix[i + k] / m | 0), c = [0, 1, 2].map(k => ix[i + k] % m), R = Math.min(...r), Q = Math.min(...c); if (Math.max(...r) !== R + 1 || Math.max(...c) !== Q + 1) { good = false; break; } const e = R * (m - 1) + Q, t = [0, 1, 2].map(k => [r[k] - R, c[k] - Q]); if (cell[e]++ && !pat) pat = [first[e], t]; else first[e] = i; }
+      if (!good || !pat || cell.some(v => !v)) continue;
+      { const i = pat[0], r = [0, 1, 2].map(k => ix[i + k] / m | 0), c = [0, 1, 2].map(k => ix[i + k] % m), R = Math.min(...r), Q = Math.min(...c); pat = [...[0, 1, 2].map(k => [r[k] - R, c[k] - Q]), ...pat[1]]; }
+      const P = G.attributes.position.array, V = G.attributes.normal.array, X = ['aI', 'aR', 'color', 'uv'].filter(k => G.attributes[k]).map(k => [G.attributes[k].array, G.attributes[k].itemSize, {aI: tol * 2, aR: tol * 2, color: .03, uv: .004}[k]]), cos = Math.cos(deg * Math.PI / 180);
+      const bad = (a, b, i) => { const ax = P[a * 3], ay = P[a * 3 + 1], az = P[a * 3 + 2], dx = P[b * 3] - ax, dy = P[b * 3 + 1] - ay, dz = P[b * 3 + 2] - az, px = P[i * 3] - ax, py = P[i * 3 + 1] - ay, pz = P[i * 3 + 2] - az, l = dx * dx + dy * dy + dz * dz, t = l > 1e-12 ? Math.min(1, Math.max(0, (px * dx + py * dy + pz * dz) / l)) : .5;
+        if ((px - dx * t) ** 2 + (py - dy * t) ** 2 + (pz - dz * t) ** 2 > tol * tol) return true;
+        const x = V[a * 3] + (V[b * 3] - V[a * 3]) * t, y = V[a * 3 + 1] + (V[b * 3 + 1] - V[a * 3 + 1]) * t, z = V[a * 3 + 2] + (V[b * 3 + 2] - V[a * 3 + 2]) * t; if ((x * V[i * 3] + y * V[i * 3 + 1] + z * V[i * 3 + 2]) < cos * Math.sqrt(x * x + y * y + z * z)) return true;
+        for (const [A, s, e] of X) for (let k = 0; k < s; k++) { const u = A[a * s + k]; if (Math.abs(u + (A[b * s + k] - u) * t - A[i * s + k]) > e) return true; } return false; };
+      const pick = (len, wid, id, use) => { const keep = [0]; let a = 0; while (a < len - 1) { let b = a + 1; for (let q = a + 2; q <= Math.min(len - 1, a + 24); q++) { let ok = true; for (let i = a + 1; i < q && ok; i++) for (const j of use) if (bad(id(a, j), id(q, j), id(i, j))) { ok = false; break; } if (!ok) break; b = q; } keep.push(b); a = b; } return keep; };
+      const seq = k => Array.from({length: k}, (_, i) => i), cols = pick(m, n, (c, r) => r * m + c, seq(n)), rows = pick(n, m, (r, c) => r * m + c, cols), out = [];
+      const map = new Map(), src = [], idOf = v => { let q = map.get(v); if (q === undefined) { q = src.length; map.set(v, q); src.push(v); } return q; }, same = (a, b) => P[a * 3] === P[b * 3] && P[a * 3 + 1] === P[b * 3 + 1] && P[a * 3 + 2] === P[b * 3 + 2];
+      for (let i = 0; i < rows.length - 1; i++) for (let j = 0; j < cols.length - 1; j++) for (let k = 0; k < 6; k += 3) { const [a, b, c] = [0, 1, 2].map(q => rows[i + pat[k + q][0]] * m + cols[j + pat[k + q][1]]); if (!same(a, b) && !same(b, c) && !same(c, a)) out.push(idOf(a), idOf(b), idOf(c)); }
+      const R = new T.BufferGeometry(); for (const [nm, at] of Object.entries(G.attributes)) { const s = at.itemSize, d = new Float32Array(src.length * s); src.forEach((v, j) => { for (let e = 0; e < s; e++) d[j * s + e] = at.array[v * s + e]; }); R.setAttribute(nm, new T.BufferAttribute(d, s)); } R.setIndex(out); return R;
+    }
+    return null;
+  };
   // 近い頂点を1つに寄せる。向きや塗り分けの番号が違う頂点は混ぜない
   const thin = (G, cell, nq) => {
     const P = G.attributes.position, N = G.attributes.normal, I = G.attributes.aI, C = G.attributes.color, ix = G.index.array, map = new Map(), rep = new Uint32Array(P.count), out = [];
@@ -1073,12 +1139,13 @@ const optimizeCar = car => {
     const R = new T.BufferGeometry(); for (const [n, at] of Object.entries(G.attributes)) { const s = at.itemSize, d = new Float32Array(src.length * s); src.forEach((v, j) => { for (let e = 0; e < s; e++) d[j * s + e] = at.array[v * s + e]; }); R.setAttribute(n, new T.BufferAttribute(d, s)); }
     R.setIndex(out); return R;
   };
-  const tiers = [[.0025, 1.5], [.012, 1.1], [.026, .8]].map(([cell, nq]) => { const t = new T.Group(); t.userData = {cell, nq}; g.add(t); return t; });
-  for (const {o, geos} of bins.values()) {
-    for (const t of tiers) { const {cell, nq} = t.userData, part = geos.map(q => thin(q, q.userData.fine ? Math.min(cell, .006) : cell, q.userData.fine ? 1.6 : nq)).filter(q => q.index.count); if (!part.length) continue; const G = mergeGeometries(part); if (!G) throw new Error('車の部品をまとめられませんでした'); const m = new T.Mesh(G, o.material); m.castShadow = o.castShadow; m.receiveShadow = o.receiveShadow; m.renderOrder = o.renderOrder; if (o.customDepthMaterial) m.customDepthMaterial = o.customDepthMaterial; t.add(m); }
+  const tiers = [1.5, 1.1, .8].map((nq, i) => { const t = new T.Group(); t.userData = {i, nq}; g.add(t); return t; });
+  for (const {o, geos, mat, rep} of bins.values()) {
+    if (rep) { const G = mergeGeometries(geos.map(q => { q.computeBoundingBox(); return q.boundingBox.max.distanceTo(q.boundingBox.min) > .03 && grid(q, [.0004, 2.5]) || thin(q, .004, 1.5); })); if (!G) throw new Error('動く部品をまとめられませんでした'); const m = new T.Mesh(G, mat); rep.local.decompose(m.position, m.quaternion, m.scale); m.castShadow = o.castShadow; m.receiveShadow = o.receiveShadow; m.renderOrder = o.renderOrder; if (o.customDepthMaterial) m.customDepthMaterial = o.customDepthMaterial; rep.parent.add(m); continue; }
+    for (const t of tiers) { const {i, nq} = t.userData, part = geos.map(q => { q.computeBoundingBox(); const {min, max} = q.boundingBox, big = max.distanceTo(min) > [.03, .10, .30][i], r = big && grid(q, [[.00025, 1.5], [.0008, 3], [.002, 6]][i]); return r || thin(q, q.userData.fine ? .006 : q.userData.cells[i], q.userData.fine ? 1.6 : nq); }).filter(q => q.index.count); if (!part.length) continue; const G = mergeGeometries(part); if (!G) throw new Error('車の部品をまとめられませんでした'); const m = new T.Mesh(G, mat); m.castShadow = o.castShadow; m.receiveShadow = o.receiveShadow; m.renderOrder = o.renderOrder; if (o.customDepthMaterial) m.customDepthMaterial = o.customDepthMaterial; t.add(m); }
   }
   let cur = 0; const show = n => { cur = n; tiers.forEach((t, i) => { t.visible = i === n; }); }; show(1);
-  return {tiers, show, update: d => { const lim = [1.5, 5]; let n = d < lim[0] ? 0 : d < lim[1] ? 1 : 2; if (n > cur && d < lim[n - 1] + .4) n = cur; if (n !== cur) show(n); }, get level() { return cur; }};
+  return {tiers, show, update: d => { const lim = [1.3, 4.5]; let n = d < lim[0] ? 0 : d < lim[1] ? 1 : 2; if (n > cur && d < lim[n - 1] + .4) n = cur; if (n !== cur) show(n); }, get level() { return cur; }};
 };
 // ---- 当たり判定: 床の高さと障害物（単位 m） ----
 const FLOORS = [[-8.25, 8.02, -5.82, 6.02, 0], [5.35, 7.75, -5.3, 3.5, .022], [1.74, 2.66, -2.5, 2.5, .15], [5.47, 7.63, -5.18, 3.38, 3.12], [.92, 4.38, -3.6, 3.6, 4.01]];
@@ -1207,12 +1274,14 @@ const makeSound = () => {
 const $ = id => document.getElementById(id), msg = $('msg'), PI = Math.PI, QUEST = /OculusBrowser|Quest/i.test(navigator.userAgent), tick = () => new Promise(r => setTimeout(r, 30));
 const FONT = '"Hiragino Sans","Noto Sans JP","Noto Sans CJK JP","Yu Gothic",sans-serif';
 async function main() {
-  await tick();
+  await tick(); fastShaders();
   const gl = new T.WebGLRenderer({canvas: $('c'), antialias: true, powerPreference: 'high-performance'});
   gl.setPixelRatio(Math.min(devicePixelRatio, QUEST ? 1 : 2)); gl.toneMapping = T.ACESFilmicToneMapping; gl.toneMappingExposure = 1.05;
   gl.shadowMap.enabled = true; gl.shadowMap.type = T.PCFSoftShadowMap; gl.xr.enabled = true; gl.xr.setReferenceSpaceType('local-floor');
   const scene = new T.Scene(), BG = new T.Color('#2b443d'); scene.background = BG; scene.fog = new T.Fog(BG, 24, 60);
   const T0 = performance.now(), W = buildWorld(gl, scene, BG, {shadow: QUEST ? 2048 : 4096}), {car, st, beams, pool} = W; await tick(); const T1 = performance.now();
+  // 手前の物から描く: 車 → 店 → 地面 → 空。隠れる所の計算を省ける
+  { const bx = new T.Box3(), s = new T.Vector3(); scene.updateMatrixWorld(true); scene.traverse(o => { if (!o.isMesh || o.material.transparent || o.renderOrder) return; for (let q = o; q; q = q.parent) if (q === car.group) return; bx.setFromObject(o).getSize(s); o.renderOrder = o.material.depthWrite === false ? 0 : s.y > 12 ? 3 : s.length() > 12 && s.y < .1 ? 2 : 1; }); }
   const lod = optimizeCar(car), T2 = performance.now(); await tick();
   
   // rig: 体の位置。頭（カメラ）と手はこの中で動く
@@ -1227,16 +1296,35 @@ async function main() {
   };
 
   // ---- 光の数の切り替え。昼は使わない明かりを外して軽くする（3通りとも最初に準備しておく） ----
-  const lights = () => { const n = W.darkness > 0; for (const p of st.pts) p.visible = n; const o = st.pts[2]; o.visible = true; o.intensity = Math.max(o.intensity, 4.5);      // 事務所の明かりは昼もつける
+  const lights = () => { const n = W.darkness > 0; for (const p of st.pts) p.visible = n; const o = st.pts[2]; o.visible = true; o.intensity = Math.max(o.intensity, 5.2); o.distance = n ? 11 : 5;      // 事務所の明かりは昼もつける
      for (const b of beams) b.visible = lamp > 0; pool.visible = lamp > 0; };
   // VR の描画先では、three.js r160 が背景と霧の色を sRGB に直さず暗く出すため、先に直した値を渡す
   const air = new T.Color(), haze = () => { BG.copy(air); if (mode === 'vr') BG.convertLinearToSRGB(); scene.fog.color.copy(BG); };
   const setTime = m => { W.setTime((m + 1440) % 1440); air.copy(BG); haze(); lights(); sound.night(W.darkness); panel.dirty = true; };
 
   // ---- 暗幕: 移動中に視野の端を暗くする／場面の切り替えで全体を暗くする ----
-  const veil = new T.Mesh(new T.SphereGeometry(.5, 32, 24), new T.ShaderMaterial({side: T.BackSide, transparent: true, depthTest: false, depthWrite: false, uniforms: {edge: {value: 0}, all: {value: 0}}, vertexShader: 'varying vec3 p;void main(){p=position;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}', fragmentShader: 'varying vec3 p;uniform float edge,all;void main(){float a=acos(clamp(-normalize(p).z,-1.,1.));gl_FragColor=vec4(0.,0.,0.,max(all,edge*smoothstep(.42,.80,a)));}'}));
+  const veil = new T.Mesh(new T.SphereGeometry(.5, 32, 24).rotateX(-PI / 2), new T.ShaderMaterial({side: T.BackSide, transparent: true, depthTest: false, depthWrite: false, uniforms: {edge: {value: 0}, all: {value: 0}}, vertexShader: 'varying vec3 p;void main(){p=position;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}', fragmentShader: 'varying vec3 p;uniform float edge,all;void main(){float a=acos(clamp(-normalize(p).z,-1.,1.));gl_FragColor=vec4(0.,0.,0.,max(all,edge*smoothstep(.42,.80,a)));}'}));
   veil.renderOrder = 999; veil.frustumCulled = false; veil.visible = false; cam.add(veil);
   let blink = null; const fade = f => { if (blink && !blink.done) { const g = blink.f; blink.f = () => { g(); f(); }; } else blink = {t: 0, f, done: false}; };
+
+  // ---- 滑らかさの番人: fps が足りないときだけ、描く解像度を少しずつ下げる。余裕があれば戻す ----
+  // 途中で変えられない機器では、必要な値を覚えておき、次に VR を始めるときに使う
+  const pace = (() => {
+    const MIN = .65, GOAL = 72; let mem = 1; try { mem = Math.min(1, Math.max(MIN, +localStorage.getItem('kg-scale') || 1)); } catch { }
+    let s = 1, base = 1, cap = 1, n = 0, t = 0, good = 0, w0 = 0, live = null, asked = 0; const save = v => { mem = v; try { localStorage.setItem('kg-scale', v.toFixed(2)); } catch { } };
+    return {
+      begin: () => { let can = false; try { can = localStorage.getItem('kg-live') === '1'; } catch { } base = can ? 1 : mem; s = can ? mem : 1; cap = 1; n = t = good = asked = 0; w0 = 0; live = can || null; if (can) asked = 1; return base; },
+      step: (dt, views) => {
+        if (!views?.length || dt <= 0 || dt >= .1) { n = t = 0; return; }
+        if (s < 1 || asked) for (const v of views) v.requestViewportScale?.(s);
+        const w = gl.xr.getCamera().cameras[0]?.viewport?.z || 0; if (!asked) w0 = w; else if (live === null && ++asked > 20) { live = w < w0 * .985; if (live) try { localStorage.setItem('kg-live', '1'); } catch { } }      // 下げてと頼んで本当に小さくなったか
+        n++; t += dt; if (t < .6) return; const f = n / t; n = t = 0;
+        if (f < GOAL - 5) { good = 0; cap = Math.min(cap, s - .02); const q = Math.max(.86, Math.sqrt(f / GOAL)); if (live === false) { save(Math.max(MIN, Math.min(mem, base * Math.sqrt(f / GOAL)))); return; } const o = s; s = Math.max(MIN / base, s * q); if (s < o && !asked) asked = 1; if (live) save(Math.max(MIN, base * s)); panel.dirty = true; }
+        else if (live && s < cap && ++good > 8) { good = 0; s = Math.min(cap, 1, s + .03); save(Math.min(1, base * s)); panel.dirty = true; }
+      },
+      get now() { return base * (live === false ? 1 : s); }, get s() { return s; }, get live() { return live; }, get next() { return mem; },
+    };
+  })();
 
   // ---- 移動 ----
   const jump = (x, y, z, yaw = null) => fade(() => { seated = false; place(x, y, z, yaw); sound.warp(); });
@@ -1286,7 +1374,7 @@ async function main() {
       const lab = (s, X, Y, a = 'left', sz = 28, k = '#e0b062') => { x.font = `600 ${sz}px ${FONT}`; x.textAlign = a; x.fillStyle = k; x.fillText(s, X, Y); };
       lab('時刻 ' + W.label, 44, 48); lab('車', 44, 208); lab('移動先', 44, 368); lab('設定', 44, 528);
       B.forEach((b, i) => { const on = b.on?.(), hot = P.hot.includes(i); x.beginPath(); x.roundRect(b.X, b.Y, b.w, b.h, 18); x.fillStyle = b.col || (hot ? '#5a7269' : on ? '#e0b062' : '#2c403a'); x.fill(); if (b.col && (on || hot)) { x.lineWidth = 7; x.strokeStyle = on ? '#fff' : '#ffffff90'; x.stroke(); } const s = typeof b.l === 'function' ? b.l() : b.l; lab(s, b.X + b.w / 2, b.Y + b.h / 2 + 2, 'center', 30, on && !hot && !b.col ? '#1d1508' : '#f6efe2'); });
-      lab(mode === 'pc' ? 'WASD 歩く　Shift 速く　クリック 触る　Q メニュー' : '左スティック 歩く（握ると速い）　右スティック 向きを変える', 44, 696, 'left', 26, '#d9d2bf'); lab(mode === 'pc' ? '何もない所で押し続けると、離した先へ移動' : 'トリガーか右スティック前 指した所へ移動　X・A メニュー', 44, 742, 'left', 26, '#d9d2bf'); lab(P.fps ? P.fps + ' fps' : '', 980, 742, 'right', 26, '#d9d2bf'); t.needsUpdate = true;
+      lab(mode === 'pc' ? 'WASD 歩く　Shift 速く　クリック 触る　Q メニュー' : '左スティック 歩く（握ると速い）　右スティック 向きを変える', 44, 696, 'left', 26, '#d9d2bf'); lab(mode === 'pc' ? '何もない所で押し続けると、離した先へ移動' : 'トリガーか右スティック前 指した所へ移動　X・A メニュー', 44, 742, 'left', 26, '#d9d2bf'); lab(P.fps ? (mode === 'vr' ? '画質' + Math.round(pace.now * 100) + '%　' : '') + P.fps + ' fps' : '', 980, 742, 'right', 26, '#d9d2bf'); t.needsUpdate = true;
     };
     P.toggle = () => { m.visible = !m.visible; sound.click(); if (m.visible) { const d = seated ? .62 : .95; v1.set(0, 0, -1).applyQuaternion(cam.quaternion); const y = Math.atan2(-v1.x, -v1.z); m.position.set(cam.position.x - Math.sin(y) * d, cam.position.y - .10, cam.position.z - Math.cos(y) * d); m.rotation.set(0, y, 0); m.scale.setScalar(seated ? .65 : 1); m.updateMatrixWorld(true); P.hover = ''; P.hot = []; P.dirty = true; } };
     P.hit = (o, d) => { if (!m.visible) return null; m.worldToLocal(v1.copy(o)); v2.copy(o).add(d); m.worldToLocal(v2).sub(v1); if (v2.z >= -1e-6) return null; const k = -v1.z / v2.z, X = v1.x + v2.x * k, Y = v1.y + v2.y * k; if (Math.abs(X) > .40 || Math.abs(Y) > .3125) return null; const px = (X / .80 + .5) * w, py = (.5 - Y / .625) * h; return {i: B.findIndex(b => px >= b.X && px <= b.X + b.w && py >= b.Y && py <= b.Y + b.h), p: v3.set(X, Y, 0).applyMatrix4(m.matrixWorld).clone()}; };
@@ -1367,7 +1455,7 @@ async function main() {
   $('pc').onclick = async () => { sound.start(); begin('pc'); place(...HOME); try { await $('c').requestPointerLock(); } catch { } };
   $('vr').onclick = async () => {
     sound.start(); $('vr').disabled = true;
-    try { const s = await navigator.xr.requestSession('immersive-vr', {optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking', 'layers']}); await gl.xr.setSession(s); gl.xr.setFoveation(1); begin('vr'); settle = 4; try { if (s.supportedFrameRates?.includes?.(72) || [...(s.supportedFrameRates || [])].includes(72)) await s.updateTargetFrameRate(72); } catch { } }
+    gl.xr.setFramebufferScaleFactor(pace.begin()); try { const s = await navigator.xr.requestSession('immersive-vr', {optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking', 'layers']}); await gl.xr.setSession(s); gl.xr.setFoveation(1); begin('vr'); settle = 4; try { if (s.supportedFrameRates?.includes?.(72) || [...(s.supportedFrameRates || [])].includes(72)) await s.updateTargetFrameRate(72); } catch { } }
     catch (e) { console.error(e); $('sub').textContent = 'VRを始められませんでした。ヘッドセットを確かめて、もう一度押してください。'; }
     $('vr').disabled = false;
   };
@@ -1397,7 +1485,7 @@ async function main() {
     }
     edge += ((comfort && mode === 'vr' && (speed > .2 || Math.abs(spin) > .3) ? .92 : 0) - edge) * Math.min(1, dt * 7);
     if (blink) { blink.t += dt; if (!blink.done && blink.t >= .13) { blink.done = true; blink.f(); blink.t = 0; } if (blink.done && blink.t > .22) blink = null; }
-    const all = blink ? blink.done ? 1 - Math.min(1, blink.t / .2) : Math.min(1, blink.t / .12) : 0; veil.material.uniforms.edge.value = edge; veil.material.uniforms.all.value = all; veil.visible = all > .002 || edge > .01;
+    const all = blink ? blink.done ? 1 - Math.min(1, blink.t / .2) : Math.min(1, blink.t / .12) : 0; veil.material.uniforms.edge.value = edge; veil.material.uniforms.all.value = all; veil.visible = all > .002 || edge > .01; if (all > .002) veil.geometry.setDrawRange(0, Infinity); else veil.geometry.setDrawRange(480, 1440);      // 端だけのときは、透明な真ん中と視界の外を描かない
     // 引き戸: 近づくと開く
     rig.updateMatrixWorld(true); head(v3); const near = level < 1 && Math.hypot(v3.x - 5.35, v3.z - 1.15) < (doorTo ? 1.7 : 1.35) ? 1 : 0; if (near !== doorTo) { doorTo = near; sound.door(); } door += Math.sign(doorTo - door) * Math.min(Math.abs(doorTo - door), dt / .6); DOOR.off = door > .45; const e = door * door * (3 - 2 * door); for (const D of st.doors) D.g.position.z = D.z + D.s * e * .74;
     lod.update(seated ? 0 : Math.hypot(Math.max(0, Math.abs(v3.x) - .9), v3.y - .8, Math.max(0, Math.abs(v3.z) - 2)));
@@ -1415,9 +1503,9 @@ async function main() {
   for (const [m, l] of CASES) { lamp = lampTo = l; car.lamp(l); setTime(m); W.drive(W.darkness); for (const b of beams) b.shadow.needsUpdate = true; for (let n = 0; n < 3; n++) { lod.show(n); gl.render(scene, cam); } await tick(); }
   shown.forEach(o => { o.visible = false; }); culled.forEach(o => { o.frustumCulled = true; }); lod.show(1); gl.shadowMap.needsUpdate = true;
 
-  const test = !!self.__test; if (test) self.__test = {T, gl, scene, rig, cam, W, car, st, lod, panel, place, toggleKey, keyG, engine: () => ({eng, ang, keyTo, side, turnV: [...turnV]}), walk, arc, floorAt, SOLID, sdf, look, sit, stand, jump, setTime, toggleLamp, turn, begin, times: [T1 - T0, T2 - T1, performance.now() - T2].map(Math.round), HOME, SPOTS, FLOORS, pushOut, update, xrHands, keys, info: () => ({mode, level, seated, door, lamp, blink: !!blink, edge}), freeze: false};
+  const test = !!self.__test; if (test) self.__test = {T, gl, scene, rig, cam, W, car, st, lod, panel, place, pace, toggleKey, keyG, engine: () => ({eng, ang, keyTo, side, turnV: [...turnV]}), walk, arc, floorAt, SOLID, sdf, look, sit, stand, jump, setTime, toggleLamp, turn, begin, times: [T1 - T0, T2 - T1, performance.now() - T2].map(Math.round), HOME, SPOTS, FLOORS, pushOut, update, xrHands, keys, info: () => ({mode, level, seated, door, lamp, blink: !!blink, edge}), freeze: false};
   title(); msg.textContent = '';
-  gl.setAnimationLoop(now => { const dt = Math.min(.1, Math.max(0, (now - prev) / 1000)); prev = now; if (test && self.__test.freeze) return; update(now, dt); gl.render(scene, cam); });
+  gl.setAnimationLoop((now, frame) => { const dt = Math.min(.1, Math.max(0, (now - prev) / 1000)); prev = now; if (test && self.__test.freeze) return; if (mode === 'vr' && frame) pace.step(dt, frame.getViewerPose(gl.xr.getReferenceSpace())?.views); update(now, dt); gl.render(scene, cam); });
 }
 main().catch(e => { console.error(e); msg.textContent = 'ジオラマを表示できませんでした。WebGLが使えるブラウザで、もう一度お試しください。'; });
 
